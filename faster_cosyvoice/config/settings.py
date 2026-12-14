@@ -77,3 +77,4 @@ class ServerConfig:
     leading_silence_preroll_ms: float = 20.0
     leading_silence_max_ms: float = 2000.0
     leading_silence_min_buffer_ms: float = 400.0
+    log_gpu_memory: bool = False

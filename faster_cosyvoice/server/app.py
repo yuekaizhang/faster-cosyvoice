@@ -27,6 +27,7 @@ from faster_cosyvoice.server.openai_speech import (
     synthesize_response_chunks,
 )
 from faster_cosyvoice.server.protocol import SpeechRequest, VoiceRequest, decode_ref_audio
+from faster_cosyvoice.streaming.gpu_memory import GpuMemoryMonitor
 from faster_cosyvoice.streaming.token2wav_batcher import Token2WavWorker
 from faster_cosyvoice.token2wav.frontend import RefAudioFrontend
 from faster_cosyvoice.token2wav.token2wav import CosyVoice3Token2Wav
@@ -82,8 +83,12 @@ def build_app(llm_cfg: LLMConfig, token2wav_cfg: Token2WavConfig,
             hift_compile=token2wav_cfg.vocoder_compile,
             stream_graph_buckets=token2wav_cfg.streaming_flow_graph_buckets,
             hift_graph_buckets=token2wav_cfg.streaming_vocoder_graph_buckets)
+        monitor = None
+        if server_cfg.log_gpu_memory:
+            monitor = GpuMemoryMonitor(runtime.token2wav, torch.cuda.memory_stats)
         runtime.batcher = Token2WavWorker(
             runtime.token2wav,
+            memory_monitor=monitor,
             mode=token2wav_cfg.batch_mode,
             max_batch=token2wav_cfg.batch_size,
             scheduler_mode=token2wav_cfg.scheduler_mode,

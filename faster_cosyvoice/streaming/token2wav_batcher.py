@@ -10,6 +10,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Optional
 
+from faster_cosyvoice.streaming.gpu_memory import GpuMemoryMonitor
 from faster_cosyvoice.streaming.token2wav_scheduler import (
     PendingChunk,
     create_scheduling_policy,
@@ -17,12 +18,20 @@ from faster_cosyvoice.streaming.token2wav_scheduler import (
 
 
 class Token2WavWorker:
-    def __init__(self, token2wav, mode: str = "serial", max_batch: int = 8,
-                 deadline_reserve_s: float = 0.1, clock=time.monotonic,
-                 scheduler_mode: str = "deadline"):
+    def __init__(
+        self,
+        token2wav,
+        mode: str = "serial",
+        max_batch: int = 8,
+        deadline_reserve_s: float = 0.1,
+        clock=time.monotonic,
+        scheduler_mode: str = "deadline",
+        memory_monitor: Optional[GpuMemoryMonitor] = None,
+    ):
         if mode not in ("serial", "packed"):
             raise ValueError(f"mode must be 'serial' or 'packed', got {mode!r}")
         self._token2wav = token2wav
+        self._memory_monitor = memory_monitor
         self._mode = mode
         self._max_batch = max_batch
         self._scheduler = create_scheduling_policy(
@@ -39,11 +48,15 @@ class Token2WavWorker:
         self._stopping = False
 
     async def start(self) -> None:
+        if self._memory_monitor is not None:
+            self._memory_monitor.start()
         self._wakeup = asyncio.Event()
         self._stopping = False
         self._task = asyncio.get_running_loop().create_task(self._run())
 
     async def stop(self) -> None:
+        if self._memory_monitor is not None:
+            self._memory_monitor.stop()
         self._stopping = True
         if self._wakeup:
             self._wakeup.set()
@@ -122,6 +135,8 @@ class Token2WavWorker:
                             fut.set_exception(e)
                         await asyncio.sleep(0)
                         continue
+                    if self._memory_monitor is not None:
+                        self._memory_monitor.after_batch([session], [plan])
                     if not fut.cancelled():
                         fut.set_result(result)
                     # Let the request coroutine consume the completed chunk
@@ -168,6 +183,8 @@ class Token2WavWorker:
                     fut.set_exception(e)
             await asyncio.sleep(0)
             return
+        if self._memory_monitor is not None:
+            self._memory_monitor.after_batch(sessions, plans)
         if len(results) != len(batch):
             error = RuntimeError(
                 "stream_step_batched returned the wrong result count: "
