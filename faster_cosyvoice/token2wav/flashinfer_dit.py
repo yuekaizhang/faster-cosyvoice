@@ -56,7 +56,9 @@ __all__ = [
     "token2wav_forward_batched",
 ]
 
-_ROPE_MAX_LEN = 4096
+# Cover the decoder's 300 s noise buffer (15,000 Mel frames) with stable
+# table addresses for CUDA Graph replay. Positions include the prompt.
+_ROPE_MAX_LEN = 16_384
 _MEL_FRAMES_PER_SECOND = 50
 _PARTIAL_ROPE_DIM = 64
 _MAX_PACK_LAYOUT_CACHE_SIZE = 64
@@ -70,6 +72,14 @@ _HAS_TRITON = HAS_TRITON
 # Backward-compatible alias for existing callers and tests.
 _chunk_causal_flat_mask = build_chunk_causal_mask
 _solve_euler_batched = solve_euler_batched
+
+
+def _check_rope_length(length: int) -> None:
+    if length > _ROPE_MAX_LEN:
+        raise ValueError(
+            f"FlashInfer Flow length {length} exceeds the RoPE limit of "
+            f"{_ROPE_MAX_LEN} Mel frames (including prompt and graph padding)"
+        )
 
 
 @dataclass(slots=True)
@@ -159,6 +169,10 @@ class FlashInferDiT(nn.Module):
         self.stream_graph_buckets = (
             sorted(int(length) for length in stream_graph_buckets) if stream_graph_buckets else None
         )
+        # A short input can still run a kernel over the entire padded bucket.
+        for buckets in (self.cuda_graph_buckets, self.stream_graph_buckets):
+            if buckets:
+                _check_rope_length(buckets[-1])
 
         self.time_embed = TimestepEmbedding(dim)
         self.input_embed = InputEmbedding(mel_dim, mu_dim, dim, spk_dim)
@@ -325,6 +339,7 @@ class FlashInferDiT(nn.Module):
         """Estimate the flow field for offline or streaming synthesis."""
         if spks is None or cond is None:
             raise ValueError("spks and cond are required")
+        _check_rope_length(x.shape[2])
 
         # Match the TensorRT path: the estimator itself always runs in the
         # weight dtype, independent of the caller's autocast context.
@@ -363,11 +378,16 @@ class FlashInferDiT(nn.Module):
 
     def _get_packed_layout(
         self,
-        document_lengths_tensor: torch.Tensor,
+        mask: torch.Tensor,
         padded_length: int,
         device: torch.device,
     ) -> _PackedLayout:
+        # Summing a half-precision mask can round 4102 frames up to 4104,
+        # producing out-of-range gather indices and incorrect RoPE positions.
+        document_lengths_tensor = torch.count_nonzero(mask[:, 0], dim=-1)
         document_lengths = tuple(int(length) for length in document_lengths_tensor.tolist())
+        if max(document_lengths) > padded_length:
+            raise ValueError("Packed document length exceeds the padded Flow input length")
         cache_key = (len(document_lengths), padded_length, document_lengths)
         layout = self._pack_cache.get(cache_key)
         if layout is not None:
@@ -457,8 +477,7 @@ class FlashInferDiT(nn.Module):
         """Run a padded batch as packed variable-length documents."""
         assert _HAS_TRITON, "packed batch mode requires triton"
         batch_size, _, padded_length = x.shape
-        document_lengths_tensor = mask[:, 0].sum(-1).to(torch.int64)
-        layout = self._get_packed_layout(document_lengths_tensor, padded_length, x.device)
+        layout = self._get_packed_layout(mask, padded_length, x.device)
         runner = self._planned_runner_docs(
             layout.document_lengths,
             x.dtype,
