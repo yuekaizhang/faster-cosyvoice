@@ -27,6 +27,12 @@ def _add_server_arguments(parser: argparse.ArgumentParser) -> None:
     group.add_argument("--host", default="0.0.0.0")
     group.add_argument("--port", type=int, default=8000)
     group.add_argument(
+        "--log-gpu-memory",
+        action="store_true",
+        help="Log front-process CUDA allocator stats every 60s and batch shapes "
+        "on increases of at least 512 MiB (default: off).",
+    )
+    group.add_argument(
         "--request-timeout-s",
         type=float,
         default=300.0,
@@ -326,6 +332,7 @@ def build_server_configs(
         port=args.port,
         gpu_memory_utilization=args.gpu_memory_utilization,
         request_timeout_s=args.request_timeout_s,
+        log_gpu_memory=args.log_gpu_memory,
         speech_token_chunk_size=args.speech_token_chunk_size,
         speech_token_chunk_growth=args.speech_token_chunk_growth,
         trim_leading_silence=args.trim_leading_silence,

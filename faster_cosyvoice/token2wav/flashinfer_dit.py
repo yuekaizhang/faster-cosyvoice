@@ -60,6 +60,7 @@ _ROPE_MAX_LEN = 4096
 _MEL_FRAMES_PER_SECOND = 50
 _PARTIAL_ROPE_DIM = 64
 _MAX_PACK_LAYOUT_CACHE_SIZE = 64
+_IM2COL_TILE_BYTES = 256 * 1024**2
 _FLOW_CHANNELS = 80
 _SPEAKER_CONDITION_DIM = 80
 
@@ -624,7 +625,7 @@ class FlashInferDiT(nn.Module):
             kernel_size,
         ) in self._conv_pos:
             padded = F.pad(output.transpose(1, 2), (kernel_size - 1, 0))
-            windows = (
+            windows_view = (
                 padded.view(
                     batch_size,
                     num_groups,
@@ -633,23 +634,19 @@ class FlashInferDiT(nn.Module):
                 )
                 .unfold(3, kernel_size, 1)
                 .permute(1, 0, 3, 4, 2)
-                .reshape(
-                    num_groups,
-                    batch_size * sequence_length,
-                    kernel_size * channels_per_group,
-                )
             )
-            output = torch.bmm(windows, transposed_weight)
-            output = (
-                output.view(
-                    num_groups,
-                    batch_size,
-                    sequence_length,
-                    channels_per_group,
-                )
-                .permute(1, 2, 0, 3)
-                .reshape(batch_size, sequence_length, num_channels)
-            )
+            # Split the view before reshape materializes the 31x expansion.
+            # Unfolding first preserves left context across tile boundaries.
+            frame_bytes = batch_size * num_channels * kernel_size * hidden.element_size()
+            tile_frames = max(1, _IM2COL_TILE_BYTES // frame_bytes)
+            parts = []
+            for tile in windows_view.split(tile_frames, dim=2):
+                windows = tile.reshape(num_groups, -1, kernel_size * channels_per_group)
+                part = torch.bmm(windows, transposed_weight)
+                del windows
+                parts.append(part.view(num_groups, batch_size, -1, channels_per_group))
+            grouped = parts[0] if len(parts) == 1 else torch.cat(parts, dim=2)
+            output = grouped.permute(1, 2, 0, 3).reshape(batch_size, sequence_length, num_channels)
             output = F.mish(output + bias)
         return output
 
